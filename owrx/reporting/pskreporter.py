@@ -3,6 +3,9 @@ import threading
 import time
 import random
 import socket
+import re
+import os
+from datetime import datetime, timezone
 from functools import reduce
 from operator import and_
 from owrx.config import Config
@@ -20,6 +23,8 @@ class PskReporter(FilteredReporter):
 
     It interfaces with pskreporter as documented here: https://pskreporter.info/pskdev.html
     """
+    callPattern = re.compile(r"^[A-Z0-9]+(\/[A-Z0-9]+){0,3}$", re.IGNORECASE)
+
     interval = 300
 
     def getSupportedModes(self):
@@ -60,15 +65,23 @@ class PskReporter(FilteredReporter):
 
         return reduce(and_, map(lambda key: s1[key] == s2[key], keys))
 
+    def spotValid(self, spot):
+        # filter out "RR73", since it is not really a locator
+        if "locator" in spot and spot["locator"] == "RR73":
+            return False
+        # check callsign for rough validity
+        return "callsign" in spot and PskReporter.callPattern.match(spot["callsign"])
+
     def spot(self, spot):
-        with self.spotLock:
-            if any(x for x in self.spots if self.spotEquals(spot, x)):
-                # dupe
-                self.dupeCounter.inc()
-            else:
-                self.spotCounter.inc()
-                self.spots.append(spot)
-            self.scheduleNextUpload()
+        if self.spotValid(spot):
+            with self.spotLock:
+                if any(x for x in self.spots if self.spotEquals(spot, x)):
+                    # dupe
+                    self.dupeCounter.inc()
+                else:
+                    self.spotCounter.inc()
+                    self.spots.append(spot)
+                self.scheduleNextUpload()
 
     def upload(self):
         try:
@@ -101,25 +114,64 @@ class Uploader(object):
         # encode complete and abbreviated records separately
         encodedSpots = []
         encodedShortSpots = []
+        sentSpots = []
+        sentShortSpots = []
         for spot in spots:
             if "locator" in spot:
                 encoded = self.encodeSpot(spot)
                 if encoded is not None:
                     encodedSpots.append(encoded)
+                    sentSpots.append(spot)
             else:
                 encoded = self.encodeShortSpot(spot)
                 if encoded is not None:
                     encodedShortSpots.append(encoded)
+                    sentShortSpots.append(spot)
 
         # send complete records which have SNR and locator
         if len(encodedSpots) > 0:
             for packet in self.getPackets(self.getSenderInformationHeader(), encodedSpots):
                 self.socket.sendto(packet, ("report.pskreporter.info", 4739))
+            self.logSpots(sentSpots, "full")
 
         # send abbreviated records that have no SNR or locator
         if len(encodedShortSpots) > 0:
             for packet in self.getPackets(self.getSenderShortInformationHeader(), encodedShortSpots):
                 self.socket.sendto(packet, ("report.pskreporter.info", 4739))
+            self.logSpots(sentShortSpots, "short")
+
+    # --- pipe-delimited log of everything sent to pskreporter ---
+    logFile = "/var/lib/openwebrx/pskreporter_sent.txt"
+    logHeader = "upload_utc|spot_utc|callsign|freq_hz|mode|snr_db|locator|record_type"
+
+    def logSpots(self, spots, recordType):
+        # never let a logging problem stop the upload itself
+        try:
+            def clean(value):
+                return "" if value is None else str(value).replace("|", "/").replace("\n", " ").strip()
+
+            uploadTime = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            lines = []
+            for spot in spots:
+                spotTime = datetime.fromtimestamp(int(spot["timestamp"] / 1000), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                lines.append("|".join([
+                    uploadTime,
+                    spotTime,
+                    clean(spot.get("callsign")),
+                    str(int(spot["freq"])),
+                    clean(spot.get("mode")),
+                    str(int(spot["db"])),
+                    clean(spot.get("locator")),
+                    recordType,
+                ]))
+
+            newFile = not os.path.exists(Uploader.logFile)
+            with open(Uploader.logFile, "a", encoding="utf-8") as f:
+                if newFile:
+                    f.write(Uploader.logHeader + "\n")
+                f.write("\n".join(lines) + "\n")
+        except Exception:
+            logger.exception("Failed to write pskreporter log file")
 
     def getPackets(self, sHeader, encodedSpots):
         def chunks(block, max_size):
